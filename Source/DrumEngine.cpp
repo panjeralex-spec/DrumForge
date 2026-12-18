@@ -95,6 +95,15 @@ DrumEngine::DrumEngine()
 
     resetNoteMap();
     reverb.setSampleRate (deviceRate);
+
+    take.resize ((size_t) maxTakeEvents);
+    writerThread.startThread();
+}
+
+DrumEngine::~DrumEngine()
+{
+    stopWavCapture();
+    writerThread.stopThread (2000);
 }
 
 //==============================================================================
@@ -259,6 +268,11 @@ void DrumEngine::handleControlMessage (int type, const MidiEvt& e)
     // hi-hat pedal position
     if (type == 0xB0 && (int) e.d1 == hatCc.load())
     {
+        hatValueLive.store (e.d2);
+
+        if (takeState.load() == (int) TakeState::Playing)
+            return;                          // a take is replaying and drives the pedal for now
+
         hatValue.store (e.d2);
 
         const float closedness = closednessFromValue (e.d2);
@@ -342,20 +356,31 @@ void DrumEngine::drainEvents()
         chokePad (HiHatOpen, false);
 
     for (int pad = 0; pad < NumPads; ++pad)
+    {
         if (pendingChoke[(size_t) pad].exchange (false))
+        {
+            recordEvent (TakeChoke, pad, 0);
             chokePad (pad);
+        }
+    }
 
     MidiEvt e;
 
     while (uiQueue.pop (e))
+    {
+        recordEvent (TakeHit, e.d1, e.d2);
         triggerNote (e.d1, e.d2);
+    }
 
     while (midiQueue.pop (e))
     {
         const int pad = noteToPad[(size_t) (e.d1 & 0x7F)].load();
 
         if (pad >= 0)
+        {
+            recordEvent (TakeHit, pad, e.d2);
             triggerNote (pad, e.d2);
+        }
     }
 }
 
@@ -643,6 +668,8 @@ void DrumEngine::getNextAudioBlock (const juce::AudioSourceChannelInfo& info)
         }
     }
 
+    applyTakeCommand();
+
     auto* buffer = info.buffer;
     const int numChannels = buffer->getNumChannels();
 
@@ -674,6 +701,24 @@ void DrumEngine::getNextAudioBlock (const juce::AudioSourceChannelInfo& info)
     while (done < info.numSamples)
     {
         const int n = std::min (chunkSize, info.numSamples - done);
+
+        // take: note pedal moves while recording, fire stored events while replaying
+        const int state = takeState.load();
+
+        if (state == (int) TakeState::Recording)
+        {
+            const int hat = hatValue.load();
+
+            if (hat >= 0 && hat != lastRecordedHat)
+            {
+                lastRecordedHat = hat;
+                recordEvent (TakePedal, hat, 0);
+            }
+        }
+        else if (state == (int) TakeState::Playing)
+        {
+            playTakeEvents();
+        }
 
         drainEvents();
 
@@ -715,8 +760,344 @@ void DrumEngine::getNextAudioBlock (const juce::AudioSourceChannelInfo& info)
             }
         }
 
+        advanceTake (n);
         done += n;
     }
+
+    takePosShared.store (takePos);
+
+    // WAV capture takes the finished mix, before the metronome click is added
+    {
+        const juce::SpinLock::ScopedTryLockType lock (writerLock);
+
+        if (lock.isLocked() && threadedWriter != nullptr)
+        {
+            const float* channels[2] = { outL, outR != nullptr ? outR : outL };
+            threadedWriter->write (channels, info.numSamples);
+        }
+    }
+
+    addMetronome (outL, outR, info.numSamples);
+}
+
+//==============================================================================
+// Record, replay, metronome and WAV capture
+
+juce::File getTakesFolder()
+{
+    return juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
+               .getChildFile ("DrumForge")
+               .getChildFile ("Takes");
+}
+
+double DrumEngine::getTakeSeconds() const
+{
+    return deviceRate > 0.0 ? (double) takePosShared.load() / deviceRate : 0.0;
+}
+
+double DrumEngine::getTakeLengthSeconds() const
+{
+    const int rate = takeRate.load();
+    return rate > 0 ? (double) takeLength.load() / (double) rate : 0.0;
+}
+
+void DrumEngine::applyTakeCommand()
+{
+    const int command = takeCommand.exchange (0);
+
+    if (command == 0)
+        return;
+
+    const int state = takeState.load();
+
+    if (command == 1 && state == (int) TakeState::Idle)
+    {
+        takeCount.store (0);
+        takeLength.store (0);
+        takeRate.store ((int) deviceRate);
+        takePos = 0;
+        lastRecordedHat = -2;
+        metroCountdown = 0.0;
+        metroBeat = 0;
+        takeState.store ((int) TakeState::Recording);
+    }
+    else if (command == 2 && state == (int) TakeState::Idle && takeCount.load() > 0)
+    {
+        takePos = 0;
+        playIndex = 0;
+        replayRatio = deviceRate / (double) juce::jmax (1, takeRate.load());
+        metroCountdown = 0.0;
+        metroBeat = 0;
+        takeState.store ((int) TakeState::Playing);
+    }
+    else if (command == 3 && state != (int) TakeState::Idle)
+    {
+        endTake();
+    }
+}
+
+void DrumEngine::recordEvent (int kind, int a, int b)
+{
+    if (takeState.load() != (int) TakeState::Recording)
+        return;
+
+    const int count = takeCount.load();
+
+    if (count >= maxTakeEvents)
+    {
+        endTake();       // the take is full
+        return;
+    }
+
+    auto& ev = take[(size_t) count];
+    ev.time = (juce::uint32) juce::jmin (takePos, (juce::int64) 0xffffffff);
+    ev.kind = (juce::uint8) kind;
+    ev.a = (juce::uint8) a;
+    ev.b = (juce::uint8) b;
+    takeCount.store (count + 1, std::memory_order_release);
+}
+
+void DrumEngine::applyPedalValue (int value)
+{
+    hatValue.store (value);
+
+    const float closedness = closednessFromValue (value);
+    const float previous = prevClosedness.exchange (closedness);
+
+    if (closedness >= 0.9f && previous < 0.6f)
+        chokePad (HiHatOpen, false);
+}
+
+void DrumEngine::playTakeEvents()
+{
+    const int count = takeCount.load (std::memory_order_acquire);
+
+    while (playIndex < count)
+    {
+        const auto& ev = take[(size_t) playIndex];
+
+        if ((juce::int64) ((double) ev.time * replayRatio) > takePos)
+            break;
+
+        switch (ev.kind)
+        {
+            case TakeHit:    triggerNote (ev.a, ev.b); break;
+            case TakePedal:  applyPedalValue (ev.a); break;
+            case TakeChoke:  chokePad (ev.a); break;
+            default: break;
+        }
+
+        ++playIndex;
+    }
+}
+
+void DrumEngine::advanceTake (int numSamples)
+{
+    const int state = takeState.load();
+
+    if (state == (int) TakeState::Idle)
+        return;
+
+    takePos += numSamples;
+
+    if (state == (int) TakeState::Playing)
+    {
+        const double end = (double) takeLength.load() * replayRatio + takeTailSeconds * deviceRate;
+
+        if ((double) takePos >= end)
+            endTake();
+    }
+}
+
+void DrumEngine::endTake()
+{
+    const int state = takeState.load();
+
+    if (state == (int) TakeState::Recording)
+    {
+        takeLength.store (takePos);
+    }
+    else if (state == (int) TakeState::Playing)
+    {
+        // hand the pedal back to the real one
+        const int live = hatValueLive.load();
+        hatValue.store (live);
+
+        if (live >= 0)
+            prevClosedness.store (closednessFromValue (live));
+    }
+
+    takeState.store ((int) TakeState::Idle);
+}
+
+void DrumEngine::addMetronome (float* left, float* right, int numSamples)
+{
+    if (! metronomeOn.load())
+    {
+        metroCountdown = 0.0;
+        metroBeat = 0;
+        clickRemaining = 0;
+        return;
+    }
+
+    const double beatSamples = 60.0 / (double) juce::jlimit (30.0f, 300.0f, bpm.load()) * deviceRate;
+
+    for (int i = 0; i < numSamples; ++i)
+    {
+        if (metroCountdown <= 0.0)
+        {
+            metroCountdown += beatSamples;
+            clickTotal = juce::jmax (1, (int) (0.03 * deviceRate));
+            clickRemaining = clickTotal;
+            clickPhase = 0.0;
+            clickFreq = (metroBeat % 4 == 0) ? 1600.0 : 1000.0;    // accent on the first beat of four
+            ++metroBeat;
+        }
+
+        metroCountdown -= 1.0;
+
+        if (clickRemaining > 0)
+        {
+            const float env = (float) clickRemaining / (float) clickTotal;
+            const float s = 0.3f * env * (float) std::sin (clickPhase);
+            clickPhase += juce::MathConstants<double>::twoPi * clickFreq / deviceRate;
+            --clickRemaining;
+
+            left[i] += s;
+
+            if (right != nullptr)
+                right[i] += s;
+        }
+    }
+}
+
+//==============================================================================
+namespace
+{
+    constexpr juce::uint32 takeMagic = 0x4b544644;   // "DFTK"
+    constexpr int takeVersion = 1;
+}
+
+bool DrumEngine::saveTake (const juce::File& file) const
+{
+    if (getTakeState() != TakeState::Idle)
+        return false;
+
+    const int count = takeCount.load();
+
+    if (count <= 0)
+        return false;
+
+    file.getParentDirectory().createDirectory();
+    file.deleteFile();
+
+    juce::FileOutputStream out (file);
+
+    if (! out.openedOk())
+        return false;
+
+    out.writeInt ((int) takeMagic);
+    out.writeInt (takeVersion);
+    out.writeInt (takeRate.load());
+    out.writeFloat (bpm.load());
+    out.writeInt64 (takeLength.load());
+    out.writeInt (count);
+
+    for (int i = 0; i < count; ++i)
+    {
+        const auto& ev = take[(size_t) i];
+        out.writeInt ((int) ev.time);
+        out.writeByte ((char) ev.kind);
+        out.writeByte ((char) ev.a);
+        out.writeByte ((char) ev.b);
+    }
+
+    out.flush();
+    return ! out.getStatus().failed();
+}
+
+bool DrumEngine::loadTake (const juce::File& file)
+{
+    if (getTakeState() != TakeState::Idle)
+        return false;
+
+    juce::FileInputStream in (file);
+
+    if (! in.openedOk())
+        return false;
+
+    if ((juce::uint32) in.readInt() != takeMagic || in.readInt() != takeVersion)
+        return false;
+
+    const int rate = in.readInt();
+    const float savedBpm = in.readFloat();
+    const juce::int64 length = in.readInt64();
+    const int count = in.readInt();
+
+    if (rate < 8000 || rate > 384000 || count <= 0 || count > maxTakeEvents || length < 0)
+        return false;
+
+    for (int i = 0; i < count; ++i)
+    {
+        auto& ev = take[(size_t) i];
+        ev.time = (juce::uint32) in.readInt();
+        ev.kind = (juce::uint8) in.readByte();
+        ev.a = (juce::uint8) in.readByte();
+        ev.b = (juce::uint8) in.readByte();
+
+        if (in.isExhausted() && i < count - 1)
+            return false;
+    }
+
+    takeRate.store (rate);
+    takeLength.store (length);
+    bpm.store (juce::jlimit (30.0f, 300.0f, savedBpm));
+    takeCount.store (count, std::memory_order_release);
+    return true;
+}
+
+bool DrumEngine::startWavCapture (const juce::File& file)
+{
+    stopWavCapture();
+
+    file.getParentDirectory().createDirectory();
+    file.deleteFile();
+
+    std::unique_ptr<juce::OutputStream> stream = file.createOutputStream();
+
+    if (stream == nullptr)
+        return false;
+
+    juce::WavAudioFormat wav;
+    auto writer = wav.createWriterFor (stream, juce::AudioFormatWriter::Options{}.withSampleRate (deviceRate)
+                                                                                .withNumChannels (2)
+                                                                                .withBitsPerSample (24));
+
+    if (writer == nullptr)
+        return false;
+
+    auto threaded = std::make_unique<juce::AudioFormatWriter::ThreadedWriter> (writer.release(), writerThread, 65536);
+
+    {
+        const juce::SpinLock::ScopedLockType lock (writerLock);
+        threadedWriter = std::move (threaded);
+    }
+
+    wavActive.store (true);
+    return true;
+}
+
+void DrumEngine::stopWavCapture()
+{
+    std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter> old;
+
+    {
+        const juce::SpinLock::ScopedLockType lock (writerLock);
+        old = std::move (threadedWriter);
+    }
+
+    wavActive.store (false);
+    old.reset();     // flushes and closes the file on this thread
 }
 
 } // namespace df
