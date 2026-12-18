@@ -1,4 +1,4 @@
-# DrumForge (phase 2)
+# DrumForge (phase 3)
 
 A drum sampler for an Alesis Nitro Mesh kit. It listens to the kit over USB-MIDI and plays your own drum samples with low latency, with per-pad volume, pitch, EQ, drive, compressor and reverb send.
 
@@ -6,7 +6,9 @@ Phase 1: MIDI input with learn mode and a live MIDI log, a kit picture where pad
 
 Phase 2: hi-hat pedal (closed, open and blended sounds, open hat stops when the foot comes down), hat pedal "chick", cymbal choke, ride bell, and extra pads for zones.
 
-Not done yet: record and replay, and the practice modes.
+Phase 3: record and replay of your playing (hits, hi-hat pedal moves and chokes), takes saved to files, a metronome click, and optional WAV recording of the sound.
+
+Not done yet: the practice modes.
 
 ## Getting the exe with GitHub (no install needed)
 
@@ -95,6 +97,15 @@ Documents\DrumForge\Kits\My Rock Kit\
 - Several files for one pad become velocity layers, quietest first (sorted by file name). Soft hits play the first file, hard hits the last.
 - Click **Rescan kits** after adding a folder, then pick it from the list.
 - Files must be single hits (one-shots). Multi-microphone formats such as DrumGizmo kits are not supported.
+
+## Record and replay
+
+- **Record** starts a take. Play your kit, then press **Stop**. The take is saved automatically as a `.dtake` file in `Documents\DrumForge\Takes`.
+- **Play** replays the take through whatever kit and sound settings are active now, so you can hear a recording on another kit. Live playing mixes in on top.
+- **Load take** opens an older take. **Open takes folder** shows the files.
+- **Save WAV** (toggle): Record also writes a 24-bit WAV file next to the take, and Play writes a `replay-` WAV file. The WAV holds the drum sound only, not the click.
+- **Click** (toggle) and **BPM**: a metronome you hear while practising or recording. It restarts at the start of each record or play, and takes remember their BPM.
+- Takes hold up to 100000 events (hours of playing).
 
 ## The controls
 
