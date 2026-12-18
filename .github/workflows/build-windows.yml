@@ -4,6 +4,11 @@ on:
   push:
   workflow_dispatch:
 
+# If you push again while a build is still running, stop the old one
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: windows-latest
@@ -11,11 +16,28 @@ jobs:
       - name: Check out the code
         uses: actions/checkout@v4
 
+      # Sets up the Microsoft C++ compiler so Ninja can use it
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      # Keeps compiled files between runs, so only changed files get rebuilt
+      - name: Set up ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: windows-release
+          max-size: 500M
+
       - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=cl
+          -DCMAKE_CXX_COMPILER=cl
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build
-        run: cmake --build build --config Release --parallel
+        run: cmake --build build
 
       - name: Upload the exe
         uses: actions/upload-artifact@v4
