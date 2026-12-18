@@ -32,6 +32,8 @@ private:
     void appendLog (const juce::String& line);
     juce::String describeEvent (const df::MidiEvt& e) const;
     void updateAudioLabel();
+    void updateHatLabel();
+    juce::String describeChokeRule (int type, int data1) const;
 
     juce::File getSettingsFile() const;
     std::unique_ptr<juce::XmlElement> loadSettings();   // returns the saved audio device state, if any
@@ -52,9 +54,14 @@ private:
     juce::TextButton audioButton { "Audio / MIDI settings" };
     juce::TextButton learnButton { "Learn" };
     juce::TextButton resetNotesButton { "Reset notes" };
+    juce::TextButton hatLearnButton { "Learn hi-hat pedal" };
+    juce::TextButton invertButton { "Invert pedal" };
+    juce::TextButton chokeLearnButton { "Learn choke" };
+    juce::TextButton chokeClearButton { "Clear chokes" };
 
     juce::Label infoLabel;
     juce::Label audioLabel;
+    juce::Label hatLabel;
     juce::Label masterTitle;
     std::vector<std::unique_ptr<MasterRow>> masterRows;
     juce::TextEditor logBox;
@@ -64,6 +71,9 @@ private:
 
     bool learning = false;
     int learnWaitingPad = -1;
+    bool hatLearnWaiting = false;
+    int chokeWaitingPad = -1;
+    juce::String lastHatText;
     int tickCount = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MainComponent)
