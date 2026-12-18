@@ -130,6 +130,28 @@ namespace
         });
     }
 
+    std::unique_ptr<Layer> synthPedalChick()
+    {
+        juce::Random rng (77);
+
+        return makeSynthLayer (0.1, [=] (int, double t) mutable
+        {
+            const float thud = (float) std::sin (twoPi * 130.0 * t) * (float) std::exp (-t * 60.0);
+            const float n = (rng.nextFloat() * 2.0f - 1.0f) * (float) std::exp (-t * 90.0);
+            return thud * 0.8f + n * 0.5f;
+        });
+    }
+
+    std::unique_ptr<Layer> synthBell()
+    {
+        return makeSynthLayer (1.4, [=] (int, double t)
+        {
+            const float tone = (float) (std::sin (twoPi * 2350.0 * t) + 0.7 * std::sin (twoPi * 3520.0 * t)
+                                        + 0.5 * std::sin (twoPi * 5190.0 * t));
+            return tone * (float) std::exp (-t * 4.2);
+        });
+    }
+
     bool nameMatchesPad (const juce::File& file, const juce::String& padName)
     {
         const auto name = file.getFileNameWithoutExtension().toLowerCase();
@@ -159,6 +181,9 @@ std::shared_ptr<Kit> KitLoader::makeBuiltInKit()
     kit->pads[HiHat].layers.push_back (synthHat (0.22, 40.0));
     kit->pads[Crash].layers.push_back (synthCymbal (2.2, 2.4, 0.5));
     kit->pads[Ride].layers.push_back (synthCymbal (1.6, 3.2, 0.9));
+    kit->pads[HiHatOpen].layers.push_back (synthHat (1.1, 4.5));
+    kit->pads[HiHatPedal].layers.push_back (synthPedalChick());
+    kit->pads[RideBell].layers.push_back (synthBell());
 
     return kit;
 }
