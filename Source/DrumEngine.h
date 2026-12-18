@@ -67,6 +67,24 @@ public:
     juce::Array<int> getNotesForPad (int pad) const;
 
     //==========================================================================
+    // Hi-hat pedal. The pedal is a MIDI controller (CC 4 on many kits). -1 = none.
+    std::atomic<int> hatCc { 4 };
+    std::atomic<bool> hatInvert { false };      // flips which end of the pedal counts as closed
+    std::atomic<bool> learnHatCc { false };     // the next CC message becomes the pedal controller
+    std::atomic<int> hatValue { -1 };           // last pedal value 0..127, -1 = nothing received yet
+
+    // 1 = pedal down (closed), 0 = pedal up (open). 1 when no pedal data has arrived.
+    float getHatClosedness() const;
+
+    //==========================================================================
+    // Choke: a MIDI message (aftertouch or controller) that silences a cymbal. One rule per pad.
+    void setLearnChokePad (int pad)  { learnChokePad.store (pad); }
+    int getLearnChokePad() const     { return learnChokePad.load(); }
+    void clearChokeRules();
+    bool getChokeRule (int pad, int& type, int& data1) const;   // type is the MIDI status nibble, 0 = none
+    void setChokeRule (int pad, int type, int data1);
+
+    //==========================================================================
     // Settings shared with the audio thread
     std::array<PadParams, NumPads> pads;
     std::atomic<float> masterDb      { 0.0f };    // -24 .. +6
@@ -93,6 +111,8 @@ private:
         int pad = 0;
         int age = 0;
         bool active = false;
+        bool fading = false;       // being choked, fades out quickly
+        float fadeLevel = 1.0f;
     };
 
     struct PadDsp
@@ -103,8 +123,15 @@ private:
         float lastLow = 1000.0f, lastMid = 1000.0f, lastMidFreq = 0.0f, lastHigh = 1000.0f;
     };
 
+    void handleControlMessage (int type, const MidiEvt& e);   // MIDI thread
+    float closednessFromValue (int value) const;
+
     void drainEvents();
-    void trigger (int pad, int velocity);
+    void triggerNote (int pad, int velocity);                 // applies the hi-hat pedal logic
+    void trigger (int pad, int velocity, float extraGain = 1.0f);
+    bool hasSamples (int pad) const;
+    void chokePad (int pad, bool wholeGroup = true);       // false = only voices of exactly this pad
+    static bool inChokeGroup (int a, int b);
     void mixVoices (int numSamples);
     void processPad (int pad, int numSamples, float* mixL, float* mixR, float* sendL, float* sendR);
 
@@ -118,11 +145,21 @@ private:
     std::array<std::atomic<int>, 128> noteToPad;
     std::atomic<int> learnPad { -1 };
 
+    // choke rules, written by the MIDI and UI threads, read by the MIDI thread
+    std::array<std::atomic<int>, NumPads> chokeType;
+    std::array<std::atomic<int>, NumPads> chokeData1;
+    std::array<std::atomic<bool>, NumPads> chokeArmed;
+    std::array<std::atomic<bool>, NumPads> pendingChoke;    // MIDI thread -> audio thread
+    std::atomic<int> learnChokePad { -1 };
+    std::atomic<bool> closeOpenHat { false };               // pedal was pushed down, silence the open hat
+    std::atomic<float> prevClosedness { 1.0f };
+
     SpscQueue<MidiEvt, 256> midiQueue;     // MIDI thread -> audio thread
     SpscQueue<MidiEvt, 64> uiQueue;        // UI thread -> audio thread (d1 = pad, d2 = velocity)
 
     // audio thread state
     double deviceRate = 44100.0;
+    float fadeStep = 0.01f;                // fade level lost per sample when a voice is choked
     std::array<Voice, maxVoices> voices;
     std::array<PadDsp, NumPads> dsp;
     std::array<juce::AudioBuffer<float>, NumPads> padBus;
