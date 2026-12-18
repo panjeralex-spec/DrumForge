@@ -33,10 +33,53 @@ MainComponent::MainComponent()
         saveSettings();
     };
 
+    // hi-hat pedal and choke
+    addAndMakeVisible (hatLearnButton);
+    addAndMakeVisible (invertButton);
+    addAndMakeVisible (chokeLearnButton);
+    addAndMakeVisible (chokeClearButton);
+
+    invertButton.setClickingTogglesState (true);
+    invertButton.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff3a7bd5));
+
+    hatLearnButton.onClick = [this]
+    {
+        engine.learnHatCc.store (true);
+        hatLearnWaiting = true;
+        infoLabel.setText ("Move the hi-hat pedal up and down now.", juce::dontSendNotification);
+    };
+
+    invertButton.onClick = [this]
+    {
+        engine.hatInvert.store (invertButton.getToggleState());
+        saveSettings();
+    };
+
+    chokeLearnButton.onClick = [this]
+    {
+        const int pad = kitView.getSelectedPad();
+        chokeWaitingPad = pad;
+        engine.setLearnChokePad (pad);
+        infoLabel.setText (juce::String ("Now grab the ") + df::padInfo (pad).label
+                               + " cymbal on your kit to choke it. The first control message it sends is learned.",
+                           juce::dontSendNotification);
+    };
+
+    chokeClearButton.onClick = [this]
+    {
+        engine.clearChokeRules();
+        chokeWaitingPad = -1;
+        engine.setLearnChokePad (-1);
+        appendLog ("All choke rules cleared.");
+        saveSettings();
+    };
+
     infoLabel.setJustificationType (juce::Justification::centredLeft);
     audioLabel.setJustificationType (juce::Justification::centredRight);
+    hatLabel.setJustificationType (juce::Justification::centredLeft);
     addAndMakeVisible (infoLabel);
     addAndMakeVisible (audioLabel);
+    addAndMakeVisible (hatLabel);
 
     // kit picture and pad editor
     addAndMakeVisible (kitView);
@@ -58,6 +101,7 @@ MainComponent::MainComponent()
     // saved settings (pad sliders, notes, master values) and the saved audio device state
     const bool firstRun = ! getSettingsFile().existsAsFile();
     auto deviceState = loadSettings();
+    invertButton.setToggleState (engine.hatInvert.load(), juce::dontSendNotification);
 
     addMasterRow ("Volume", -24.0, 6.0, 0.1, " dB", engine.masterDb.load(),
                   [this] (float v) { engine.masterDb.store (v); });
@@ -93,7 +137,9 @@ MainComponent::MainComponent()
     if (juce::MidiInput::getAvailableDevices().isEmpty())
         appendLog ("No MIDI input found. Plug in the kit with the USB cable, then open Audio / MIDI settings.");
 
-    setSize (1120, 740);
+    updateHatLabel();
+
+    setSize (1120, 800);
     startTimerHz (60);
 }
 
@@ -130,10 +176,21 @@ void MainComponent::resized()
     top.removeFromLeft (6);
     resetNotesButton.setBounds (top.removeFromLeft (100));
 
+    area.removeFromTop (6);
+    auto second = area.removeFromTop (32);
+    hatLearnButton.setBounds (second.removeFromLeft (150));
+    second.removeFromLeft (6);
+    invertButton.setBounds (second.removeFromLeft (110));
+    second.removeFromLeft (16);
+    chokeLearnButton.setBounds (second.removeFromLeft (120));
+    second.removeFromLeft (6);
+    chokeClearButton.setBounds (second.removeFromLeft (120));
+
     area.removeFromTop (4);
     auto info = area.removeFromTop (24);
     infoLabel.setBounds (info.removeFromLeft (info.getWidth() / 2));
     audioLabel.setBounds (info);
+    hatLabel.setBounds (area.removeFromTop (22));
 
     area.removeFromBottom (0);
     logBox.setBounds (area.removeFromBottom (150));
@@ -311,7 +368,12 @@ juce::String MainComponent::describeEvent (const df::MidiEvt& e) const
 
         case 0x80:  return ch + "note off  " + juce::String (d1);
         case 0xA0:  return ch + "poly aftertouch  note " + juce::String (d1) + " = " + juce::String (d2);
-        case 0xB0:  return ch + "control change " + juce::String (d1) + " = " + juce::String (d2);
+        case 0xB0:
+        {
+            const juce::String note = d1 == engine.hatCc.load() ? "  (hi-hat pedal)" : juce::String();
+            return ch + "control change " + juce::String (d1) + " = " + juce::String (d2) + note;
+        }
+
         case 0xC0:  return ch + "program change " + juce::String (d1);
         case 0xD0:  return ch + "channel aftertouch = " + juce::String (d1);
         case 0xE0:  return ch + "pitch bend " + juce::String (d2 * 128 + d1);
@@ -348,6 +410,36 @@ void MainComponent::updateAudioLabel()
     }
 }
 
+juce::String MainComponent::describeChokeRule (int type, int data1) const
+{
+    switch (type)
+    {
+        case 0xA0:  return "poly aftertouch on note " + juce::String (data1);
+        case 0xD0:  return "channel aftertouch";
+        case 0xB0:  return "control change " + juce::String (data1);
+        default:    return "message 0x" + juce::String::toHexString (type);
+    }
+}
+
+void MainComponent::updateHatLabel()
+{
+    juce::String text;
+    const int value = engine.hatValue.load();
+    const int cc = engine.hatCc.load();
+
+    if (value < 0)
+        text = "Hi-hat pedal: no data yet from CC " + juce::String (cc) + ". Move the pedal, or use Learn hi-hat pedal.";
+    else
+        text = "Hi-hat pedal: " + juce::String (juce::roundToInt (engine.getHatClosedness() * 100.0f))
+               + " percent closed (CC " + juce::String (cc) + ", value " + juce::String (value) + ")";
+
+    if (text != lastHatText)
+    {
+        lastHatText = text;
+        hatLabel.setText (text, juce::dontSendNotification);
+    }
+}
+
 void MainComponent::timerCallback()
 {
     kitView.tick();
@@ -377,7 +469,35 @@ void MainComponent::timerCallback()
         saveSettings();
     }
 
+    // hi-hat pedal learn finished
+    if (hatLearnWaiting && ! engine.learnHatCc.load())
+    {
+        hatLearnWaiting = false;
+        appendLog ("Hi-hat pedal controller set to CC " + juce::String (engine.hatCc.load()));
+        infoLabel.setText ("Hi-hat pedal learned. If open and closed sound swapped, click Invert pedal.",
+                           juce::dontSendNotification);
+        saveSettings();
+    }
+
+    // choke learn finished
+    if (chokeWaitingPad >= 0 && engine.getLearnChokePad() < 0)
+    {
+        int type = 0, data1 = -1;
+
+        if (engine.getChokeRule (chokeWaitingPad, type, data1))
+        {
+            appendLog (juce::String ("Choke learned for ") + df::padInfo (chokeWaitingPad).label
+                       + ": " + describeChokeRule (type, data1));
+            infoLabel.setText ("Choke learned. Hit the cymbal, then grab it to test.", juce::dontSendNotification);
+        }
+
+        chokeWaitingPad = -1;
+        saveSettings();
+    }
+
     ++tickCount;
+
+    updateHatLabel();
 
     if (tickCount % 60 == 0)
         updateAudioLabel();
@@ -405,6 +525,8 @@ std::unique_ptr<juce::XmlElement> MainComponent::loadSettings()
     engine.velocityCurve.store ((float) root->getDoubleAttribute ("velocityCurve", 1.0));
     engine.reverbRoom.store ((float) root->getDoubleAttribute ("reverbRoom", 0.35));
     engine.reverbReturn.store ((float) root->getDoubleAttribute ("reverbReturn", 0.5));
+    engine.hatCc.store (root->getIntAttribute ("hatCc", 4));
+    engine.hatInvert.store (root->getBoolAttribute ("hatInvert", false));
 
     const auto savedKit = root->getStringAttribute ("kit");
 
@@ -443,6 +565,15 @@ std::unique_ptr<juce::XmlElement> MainComponent::loadSettings()
                 engine.setNoteForPad (pad, note);
     }
 
+    for (auto* chokeXml : root->getChildWithTagNameIterator ("CHOKE"))
+    {
+        const auto name = chokeXml->getStringAttribute ("pad");
+
+        for (int pad = 0; pad < df::NumPads; ++pad)
+            if (name == df::padInfo (pad).fileName)
+                engine.setChokeRule (pad, chokeXml->getIntAttribute ("type", 0), chokeXml->getIntAttribute ("data1", -1));
+    }
+
     if (auto* deviceXml = root->getChildByName ("DEVICESETUP"))
         return std::make_unique<juce::XmlElement> (*deviceXml);
 
@@ -458,6 +589,8 @@ void MainComponent::saveSettings()
     root.setAttribute ("velocityCurve", (double) engine.velocityCurve.load());
     root.setAttribute ("reverbRoom", (double) engine.reverbRoom.load());
     root.setAttribute ("reverbReturn", (double) engine.reverbReturn.load());
+    root.setAttribute ("hatCc", engine.hatCc.load());
+    root.setAttribute ("hatInvert", engine.hatInvert.load() ? 1 : 0);
 
     for (int pad = 0; pad < df::NumPads; ++pad)
     {
@@ -485,6 +618,19 @@ void MainComponent::saveSettings()
             auto* noteXml = root.createNewChildElement ("NOTE");
             noteXml->setAttribute ("note", note);
             noteXml->setAttribute ("pad", df::padInfo (pad).fileName);
+        }
+    }
+
+    for (int pad = 0; pad < df::NumPads; ++pad)
+    {
+        int type = 0, data1 = -1;
+
+        if (engine.getChokeRule (pad, type, data1))
+        {
+            auto* chokeXml = root.createNewChildElement ("CHOKE");
+            chokeXml->setAttribute ("pad", df::padInfo (pad).fileName);
+            chokeXml->setAttribute ("type", type);
+            chokeXml->setAttribute ("data1", data1);
         }
     }
 
