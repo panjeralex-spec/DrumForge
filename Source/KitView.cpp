@@ -21,6 +21,9 @@ namespace
         { 0.11f, 0.45f, 0.14f, 0.10f, true  },   // Hi-hat
         { 0.23f, 0.17f, 0.17f, 0.12f, true  },   // Crash
         { 0.80f, 0.21f, 0.19f, 0.13f, true  },   // Ride
+        { 0.11f, 0.29f, 0.14f, 0.10f, true  },   // Hat open
+        { 0.07f, 0.66f, 0.10f, 0.13f, false },   // Hat pedal
+        { 0.87f, 0.31f, 0.10f, 0.08f, true  },   // Ride bell
     };
 
     constexpr float aspect = 1.4f;
