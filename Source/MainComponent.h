@@ -33,6 +33,12 @@ private:
     juce::String describeEvent (const df::MidiEvt& e) const;
     void updateAudioLabel();
     void updateHatLabel();
+    void updateTakeUi();
+    void startRecording();
+    void startPlayback();
+    void finishTake();
+    void flushPendingWav();
+    void loadTakeDialog();
     juce::String describeChokeRule (int type, int data1) const;
 
     juce::File getSettingsFile() const;
@@ -59,6 +65,18 @@ private:
     juce::TextButton chokeLearnButton { "Learn choke" };
     juce::TextButton chokeClearButton { "Clear chokes" };
 
+    juce::TextButton recordButton { "Record" };
+    juce::TextButton playButton { "Play" };
+    juce::TextButton stopButton { "Stop" };
+    juce::TextButton loadTakeButton { "Load take" };
+    juce::TextButton takesFolderButton { "Open takes folder" };
+    juce::TextButton wavButton { "Save WAV" };
+    juce::TextButton clickButton { "Click" };
+    juce::Label bpmLabel;
+    juce::Slider bpmSlider;
+    juce::Label takeLabel;
+    std::unique_ptr<juce::FileChooser> fileChooser;
+
     juce::Label infoLabel;
     juce::Label audioLabel;
     juce::Label hatLabel;
@@ -74,7 +92,17 @@ private:
     bool hatLearnWaiting = false;
     int chokeWaitingPad = -1;
     juce::String lastHatText;
+    juce::String lastTakeText;
     int tickCount = 0;
+
+    // take state on the UI side
+    bool takeBusy = false;            // a record or replay was started from the buttons
+    bool takeIsRecording = false;
+    bool takeSawActive = false;       // the audio thread has really started it
+    int takeWaitTicks = 0;
+    int wavStopTicks = 0;             // keeps the WAV running a moment so cymbal tails are not cut
+    juce::String takeStamp;
+    juce::File pendingWavFile;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MainComponent)
 };
