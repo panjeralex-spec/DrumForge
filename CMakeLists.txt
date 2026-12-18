@@ -1,31 +1,43 @@
-#pragma once
+cmake_minimum_required(VERSION 3.22)
 
-#include "DrumEngine.h"
+# Static C++ runtime on Windows, so the exe runs without installing the Visual C++ redistributable
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-// Sliders for the selected pad: volume, pitch, EQ, drive, compressor, reverb send
-class PadEditor : public juce::Component
-{
-public:
-    explicit PadEditor (df::DrumEngine& engineToUse);
+project(DrumForge VERSION 0.1.0 LANGUAGES C CXX)
 
-    void setPad (int pad);
-    void resized() override;
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-private:
-    struct Row
-    {
-        juce::Label label;
-        juce::Slider slider;
-        std::atomic<float> df::PadParams::* member = nullptr;
-        double defaultValue = 0.0;
-    };
+# JUCE version, change here if you want a different one
+include(FetchContent)
+FetchContent_Declare(JUCE
+    GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
+    GIT_TAG 9.0.7
+    GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(JUCE)
 
-    void addRow (const juce::String& name, std::atomic<float> df::PadParams::* member,
-                 double low, double high, double step, const juce::String& suffix, double defaultValue);
+juce_add_gui_app(DrumForge
+    PRODUCT_NAME "DrumForge"
+    NEEDS_WEB_BROWSER FALSE
+    NEEDS_CURL FALSE)
 
-    df::DrumEngine& engine;
-    int pad = 0;
-    bool updating = false;
-    juce::Label title;
-    std::vector<std::unique_ptr<Row>> rows;
-};
+target_sources(DrumForge
+    PRIVATE
+        Source/Main.cpp
+        Source/MainComponent.cpp
+        Source/DrumEngine.cpp
+        Source/Kit.cpp
+        Source/KitView.cpp
+        Source/PadEditor.cpp)
+
+target_compile_definitions(DrumForge
+    PRIVATE
+        JUCE_WEB_BROWSER=0
+        JUCE_USE_CURL=0
+        JUCE_ASIO=1)                    # lets FlexASIO or ASIO4ALL drivers be used for low latency
+
+target_link_libraries(DrumForge
+    PRIVATE
+        juce::juce_audio_utils
+    PUBLIC
+        juce::juce_recommended_config_flags)
