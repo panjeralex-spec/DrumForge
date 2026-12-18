@@ -85,8 +85,64 @@ DrumEngine::DrumEngine()
     for (auto& f : padFlash)
         f.store (0.0f);
 
+    for (int pad = 0; pad < NumPads; ++pad)
+    {
+        chokeType[(size_t) pad].store (0);
+        chokeData1[(size_t) pad].store (-1);
+        chokeArmed[(size_t) pad].store (true);
+        pendingChoke[(size_t) pad].store (false);
+    }
+
     resetNoteMap();
     reverb.setSampleRate (deviceRate);
+}
+
+//==============================================================================
+float DrumEngine::closednessFromValue (int value) const
+{
+    const float c = juce::jlimit (0.0f, 1.0f, (float) value / 127.0f);
+    return hatInvert.load() ? 1.0f - c : c;
+}
+
+float DrumEngine::getHatClosedness() const
+{
+    const int value = hatValue.load();
+    return value < 0 ? 1.0f : closednessFromValue (value);
+}
+
+void DrumEngine::clearChokeRules()
+{
+    for (int pad = 0; pad < NumPads; ++pad)
+        chokeType[(size_t) pad].store (0);
+}
+
+bool DrumEngine::getChokeRule (int pad, int& type, int& data1) const
+{
+    if (pad < 0 || pad >= NumPads)
+        return false;
+
+    type = chokeType[(size_t) pad].load();
+    data1 = chokeData1[(size_t) pad].load();
+    return type != 0;
+}
+
+void DrumEngine::setChokeRule (int pad, int type, int data1)
+{
+    if (pad < 0 || pad >= NumPads)
+        return;
+
+    chokeData1[(size_t) pad].store (data1);
+    chokeArmed[(size_t) pad].store (false);
+    chokeType[(size_t) pad].store (type);
+}
+
+bool DrumEngine::inChokeGroup (int a, int b)
+{
+    if (a == b)
+        return true;
+
+    return (a == Ride && b == RideBell) || (a == RideBell && b == Ride)
+        || (a == HiHat && b == HiHatOpen) || (a == HiHatOpen && b == HiHat);
 }
 
 void DrumEngine::setKit (std::shared_ptr<Kit> newKit)
@@ -162,7 +218,8 @@ void DrumEngine::handleIncomingMidiMessage (juce::MidiInput*, const juce::MidiMe
     e.d1 = size > 1 ? (juce::uint8) (raw[1] & 0x7F) : (juce::uint8) 0;
     e.d2 = size > 2 ? (juce::uint8) (raw[2] & 0x7F) : (juce::uint8) 0;
 
-    const bool isNoteOn = (e.status & 0xF0) == 0x90 && e.d2 > 0;
+    const int type = e.status & 0xF0;
+    const bool isNoteOn = type == 0x90 && e.d2 > 0;
 
     if (isNoteOn)
     {
@@ -174,16 +231,87 @@ void DrumEngine::handleIncomingMidiMessage (juce::MidiInput*, const juce::MidiMe
             learnPad.store (-1);
         }
 
+        // a new hit on a pad re-arms its choke
+        const int pad = noteToPad[(size_t) e.d1].load();
+
+        if (pad >= 0)
+            chokeArmed[(size_t) pad].store (true);
+
         midiQueue.push (e);
+    }
+    else if (type == 0xB0 || type == 0xA0 || type == 0xD0)
+    {
+        handleControlMessage (type, e);
     }
 
     logQueue.push (e);
+}
+
+void DrumEngine::handleControlMessage (int type, const MidiEvt& e)
+{
+    // learning the hi-hat pedal controller: the next CC message is the pedal
+    if (type == 0xB0 && learnHatCc.load())
+    {
+        hatCc.store (e.d1);
+        learnHatCc.store (false);
+    }
+
+    // hi-hat pedal position
+    if (type == 0xB0 && (int) e.d1 == hatCc.load())
+    {
+        hatValue.store (e.d2);
+
+        const float closedness = closednessFromValue (e.d2);
+        const float previous = prevClosedness.exchange (closedness);
+
+        if (closedness >= 0.9f && previous < 0.6f)
+            closeOpenHat.store (true);       // foot came down, the open hat stops ringing
+
+        return;
+    }
+
+    // learning a choke message for a pad
+    const int learnPadIndex = learnChokePad.load();
+
+    if (learnPadIndex >= 0 && learnPadIndex < NumPads)
+    {
+        chokeData1[(size_t) learnPadIndex].store (type == 0xD0 ? -1 : (int) e.d1);
+        chokeArmed[(size_t) learnPadIndex].store (false);
+        chokeType[(size_t) learnPadIndex].store (type);
+        learnChokePad.store (-1);
+        return;
+    }
+
+    // choke rules: a matching message with a high value silences the pad
+    const int value = type == 0xD0 ? (int) e.d1 : (int) e.d2;
+
+    for (int pad = 0; pad < NumPads; ++pad)
+    {
+        if (chokeType[(size_t) pad].load() != type)
+            continue;
+
+        const int wanted = chokeData1[(size_t) pad].load();
+
+        if (type != 0xD0 && wanted >= 0 && (int) e.d1 != wanted)
+            continue;
+
+        if (value >= 64)
+        {
+            if (chokeArmed[(size_t) pad].exchange (false))
+                pendingChoke[(size_t) pad].store (true);
+        }
+        else if (value < 16)
+        {
+            chokeArmed[(size_t) pad].store (true);
+        }
+    }
 }
 
 //==============================================================================
 void DrumEngine::prepareToPlay (int, double sampleRate)
 {
     deviceRate = sampleRate;
+    fadeStep = (float) (1.0 / (0.03 * sampleRate));   // choked sounds fade out in 30 ms
     reverb.setSampleRate (sampleRate);
     reverb.reset();
     lastRoom = -1.0f;
@@ -210,21 +338,85 @@ void DrumEngine::prepareToPlay (int, double sampleRate)
 
 void DrumEngine::drainEvents()
 {
+    if (closeOpenHat.exchange (false))
+        chokePad (HiHatOpen, false);
+
+    for (int pad = 0; pad < NumPads; ++pad)
+        if (pendingChoke[(size_t) pad].exchange (false))
+            chokePad (pad);
+
     MidiEvt e;
 
     while (uiQueue.pop (e))
-        trigger (e.d1, e.d2);
+        triggerNote (e.d1, e.d2);
 
     while (midiQueue.pop (e))
     {
         const int pad = noteToPad[(size_t) (e.d1 & 0x7F)].load();
 
         if (pad >= 0)
-            trigger (pad, e.d2);
+            triggerNote (pad, e.d2);
     }
 }
 
-void DrumEngine::trigger (int pad, int velocity)
+bool DrumEngine::hasSamples (int pad) const
+{
+    return activeKit != nullptr && ! activeKit->pads[(size_t) pad].layers.empty();
+}
+
+void DrumEngine::chokePad (int pad, bool wholeGroup)
+{
+    for (auto& voice : voices)
+    {
+        const bool affected = wholeGroup ? inChokeGroup (voice.pad, pad) : voice.pad == pad;
+
+        if (voice.active && ! voice.fading && affected)
+        {
+            voice.fading = true;
+            voice.fadeLevel = 1.0f;
+        }
+    }
+}
+
+void DrumEngine::triggerNote (int pad, int velocity)
+{
+    if (pad == HiHatPedal)
+    {
+        // foot down: the open hat stops, then the pedal "chick" plays
+        chokePad (HiHatOpen, false);
+        trigger (pad, velocity);
+        return;
+    }
+
+    // the hi-hat pad picks closed or open from the pedal position, once the pedal has sent data
+    if (pad == HiHat && hatValue.load() >= 0 && hasSamples (HiHatOpen))
+    {
+        const float closed = getHatClosedness();
+
+        if (closed >= 0.85f)
+        {
+            chokePad (HiHatOpen, false);
+            trigger (HiHat, velocity);
+        }
+        else if (closed <= 0.15f)
+        {
+            trigger (HiHatOpen, velocity);
+        }
+        else
+        {
+            // in between: blend closed and open, equal power
+            const float t = (closed - 0.15f) / 0.7f;
+            trigger (HiHat, velocity, std::sqrt (t));
+            trigger (HiHatOpen, velocity, std::sqrt (1.0f - t));
+        }
+
+        return;
+    }
+
+    trigger (pad, velocity);
+}
+
+void DrumEngine::trigger (int pad, int velocity, float extraGain)
 {
     if (pad < 0 || pad >= NumPads)
         return;
@@ -272,9 +464,11 @@ void DrumEngine::trigger (int pad, int velocity)
     slot->buffer = &layer.audio;
     slot->position = 0.0;
     slot->rate = std::pow (2.0, (double) semis / 12.0) * layer.sampleRate / deviceRate;
-    slot->gain = 0.7f * std::pow (v, curve);
+    slot->gain = 0.7f * std::pow (v, curve) * extraGain;
     slot->pad = pad;
     slot->age = 0;
+    slot->fading = false;
+    slot->fadeLevel = 1.0f;
     slot->active = true;
 }
 
@@ -297,6 +491,8 @@ void DrumEngine::mixVoices (int numSamples)
         double pos = voice.position;
         const double rate = voice.rate;
         const float gain = voice.gain;
+        float fade = voice.fadeLevel;
+        const bool fading = voice.fading;
 
         for (int i = 0; i < numSamples; ++i)
         {
@@ -308,13 +504,26 @@ void DrumEngine::mixVoices (int numSamples)
                 break;
             }
 
+            if (fading)
+            {
+                fade -= fadeStep;
+
+                if (fade <= 0.0f)
+                {
+                    voice.active = false;
+                    break;
+                }
+            }
+
             const float frac = (float) (pos - (double) idx);
-            busL[i] += (srcL[idx] + (srcL[idx + 1] - srcL[idx]) * frac) * gain;
-            busR[i] += (srcR[idx] + (srcR[idx + 1] - srcR[idx]) * frac) * gain;
+            const float g = gain * fade;
+            busL[i] += (srcL[idx] + (srcL[idx + 1] - srcL[idx]) * frac) * g;
+            busR[i] += (srcR[idx] + (srcR[idx + 1] - srcR[idx]) * frac) * g;
             pos += rate;
         }
 
         voice.position = pos;
+        voice.fadeLevel = fade;
         dsp[(size_t) voice.pad].tailSamples = tail;
     }
 }
