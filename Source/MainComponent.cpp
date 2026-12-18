@@ -74,6 +74,52 @@ MainComponent::MainComponent()
         saveSettings();
     };
 
+    // record and replay
+    addAndMakeVisible (recordButton);
+    addAndMakeVisible (playButton);
+    addAndMakeVisible (stopButton);
+    addAndMakeVisible (loadTakeButton);
+    addAndMakeVisible (takesFolderButton);
+    addAndMakeVisible (wavButton);
+    addAndMakeVisible (clickButton);
+    addAndMakeVisible (bpmLabel);
+    addAndMakeVisible (bpmSlider);
+    addAndMakeVisible (takeLabel);
+
+    recordButton.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xffd23b3b));
+    playButton.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff2f9e5b));
+
+    wavButton.setClickingTogglesState (true);
+    wavButton.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff3a7bd5));
+    clickButton.setClickingTogglesState (true);
+    clickButton.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff3a7bd5));
+
+    bpmLabel.setText ("BPM", juce::dontSendNotification);
+    bpmLabel.setJustificationType (juce::Justification::centredRight);
+    bpmSlider.setSliderStyle (juce::Slider::LinearHorizontal);
+    bpmSlider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 52, 22);
+    bpmSlider.setRange (40.0, 240.0, 1.0);
+
+    takeLabel.setJustificationType (juce::Justification::centredLeft);
+
+    recordButton.onClick = [this] { startRecording(); };
+    playButton.onClick = [this] { startPlayback(); };
+    stopButton.onClick = [this] { engine.requestStop(); };
+    loadTakeButton.onClick = [this] { loadTakeDialog(); };
+    takesFolderButton.onClick = []
+    {
+        auto folder = df::getTakesFolder();
+        folder.createDirectory();
+        folder.revealToUser();
+    };
+    clickButton.onClick = [this]
+    {
+        engine.metronomeOn.store (clickButton.getToggleState());
+        saveSettings();
+    };
+    wavButton.onClick = [this] { saveSettings(); };
+    bpmSlider.onValueChange = [this] { engine.bpm.store ((float) bpmSlider.getValue()); };
+
     infoLabel.setJustificationType (juce::Justification::centredLeft);
     audioLabel.setJustificationType (juce::Justification::centredRight);
     hatLabel.setJustificationType (juce::Justification::centredLeft);
@@ -102,6 +148,8 @@ MainComponent::MainComponent()
     const bool firstRun = ! getSettingsFile().existsAsFile();
     auto deviceState = loadSettings();
     invertButton.setToggleState (engine.hatInvert.load(), juce::dontSendNotification);
+    clickButton.setToggleState (engine.metronomeOn.load(), juce::dontSendNotification);
+    bpmSlider.setValue (engine.bpm.load(), juce::dontSendNotification);
 
     addMasterRow ("Volume", -24.0, 6.0, 0.1, " dB", engine.masterDb.load(),
                   [this] (float v) { engine.masterDb.store (v); });
@@ -186,11 +234,31 @@ void MainComponent::resized()
     second.removeFromLeft (6);
     chokeClearButton.setBounds (second.removeFromLeft (120));
 
+    area.removeFromTop (6);
+    auto third = area.removeFromTop (32);
+    recordButton.setBounds (third.removeFromLeft (90));
+    third.removeFromLeft (6);
+    playButton.setBounds (third.removeFromLeft (80));
+    third.removeFromLeft (6);
+    stopButton.setBounds (third.removeFromLeft (80));
+    third.removeFromLeft (16);
+    loadTakeButton.setBounds (third.removeFromLeft (110));
+    third.removeFromLeft (6);
+    takesFolderButton.setBounds (third.removeFromLeft (150));
+    third.removeFromLeft (16);
+    wavButton.setBounds (third.removeFromLeft (100));
+    third.removeFromLeft (6);
+    clickButton.setBounds (third.removeFromLeft (80));
+    third.removeFromLeft (10);
+    bpmLabel.setBounds (third.removeFromLeft (40));
+    bpmSlider.setBounds (third.removeFromLeft (260));
+
     area.removeFromTop (4);
     auto info = area.removeFromTop (24);
     infoLabel.setBounds (info.removeFromLeft (info.getWidth() / 2));
     audioLabel.setBounds (info);
     hatLabel.setBounds (area.removeFromTop (22));
+    takeLabel.setBounds (area.removeFromTop (22));
 
     area.removeFromBottom (0);
     logBox.setBounds (area.removeFromBottom (150));
@@ -498,12 +566,223 @@ void MainComponent::timerCallback()
     ++tickCount;
 
     updateHatLabel();
+    updateTakeUi();
 
     if (tickCount % 60 == 0)
         updateAudioLabel();
 
     if (tickCount % 1800 == 0)   // about every 30 seconds
         saveSettings();
+}
+
+//==============================================================================
+namespace
+{
+    juce::String formatTime (double seconds)
+    {
+        const int t = (int) seconds;
+        return juce::String (t / 60) + ":" + juce::String (t % 60).paddedLeft ('0', 2);
+    }
+}
+
+void MainComponent::flushPendingWav()
+{
+    if (wavStopTicks > 0)
+    {
+        engine.stopWavCapture();
+        appendLog ("WAV saved: " + pendingWavFile.getFullPathName());
+        wavStopTicks = 0;
+    }
+}
+
+void MainComponent::startRecording()
+{
+    if (takeBusy || engine.getTakeState() != df::DrumEngine::TakeState::Idle)
+    {
+        infoLabel.setText ("Press Stop first.", juce::dontSendNotification);
+        return;
+    }
+
+    flushPendingWav();
+
+    takeStamp = juce::Time::getCurrentTime().formatted ("%Y%m%d-%H%M%S");
+
+    if (wavButton.getToggleState())
+    {
+        pendingWavFile = df::getTakesFolder().getChildFile ("take-" + takeStamp + ".wav");
+
+        if (! engine.startWavCapture (pendingWavFile))
+            appendLog ("Could not create the WAV file, recording the take only.");
+    }
+
+    engine.requestRecord();
+    takeBusy = true;
+    takeIsRecording = true;
+    takeSawActive = false;
+    takeWaitTicks = 0;
+    infoLabel.setText ("Recording. Play your kit, then press Stop.", juce::dontSendNotification);
+}
+
+void MainComponent::startPlayback()
+{
+    if (takeBusy || engine.getTakeState() != df::DrumEngine::TakeState::Idle)
+    {
+        infoLabel.setText ("Press Stop first.", juce::dontSendNotification);
+        return;
+    }
+
+    if (engine.getTakeEventCount() <= 0)
+    {
+        infoLabel.setText ("No take yet. Press Record, or Load take.", juce::dontSendNotification);
+        return;
+    }
+
+    flushPendingWav();
+
+    takeStamp = juce::Time::getCurrentTime().formatted ("%Y%m%d-%H%M%S");
+
+    if (wavButton.getToggleState())
+    {
+        pendingWavFile = df::getTakesFolder().getChildFile ("replay-" + takeStamp + ".wav");
+
+        if (! engine.startWavCapture (pendingWavFile))
+            appendLog ("Could not create the WAV file, playing without saving.");
+    }
+
+    engine.requestPlay();
+    takeBusy = true;
+    takeIsRecording = false;
+    takeSawActive = false;
+    takeWaitTicks = 0;
+    infoLabel.setText ("Playing the take on the current kit.", juce::dontSendNotification);
+}
+
+void MainComponent::finishTake()
+{
+    takeBusy = false;
+
+    if (takeIsRecording)
+    {
+        const int count = engine.getTakeEventCount();
+
+        if (count > 0)
+        {
+            const auto file = df::getTakesFolder().getChildFile ("take-" + takeStamp + ".dtake");
+
+            if (engine.saveTake (file))
+                appendLog ("Take saved: " + file.getFullPathName() + " (" + juce::String (count) + " events, "
+                           + formatTime (engine.getTakeLengthSeconds()) + ")");
+            else
+                appendLog ("The take could not be written to a file, but you can still press Play.");
+        }
+        else
+        {
+            appendLog ("Nothing was played, so no take file was made.");
+        }
+
+        if (engine.isWavCapturing())
+            wavStopTicks = 150;        // about 2.5 seconds more, so cymbal and reverb tails are kept
+
+        infoLabel.setText (currentKitName, juce::dontSendNotification);
+    }
+    else
+    {
+        if (engine.isWavCapturing())
+        {
+            engine.stopWavCapture();
+            appendLog ("WAV saved: " + pendingWavFile.getFullPathName());
+        }
+
+        infoLabel.setText (currentKitName, juce::dontSendNotification);
+    }
+}
+
+void MainComponent::loadTakeDialog()
+{
+    if (takeBusy || engine.getTakeState() != df::DrumEngine::TakeState::Idle)
+    {
+        infoLabel.setText ("Press Stop first.", juce::dontSendNotification);
+        return;
+    }
+
+    auto folder = df::getTakesFolder();
+    folder.createDirectory();
+
+    fileChooser = std::make_unique<juce::FileChooser> ("Load a take", folder, "*.dtake");
+
+    fileChooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                              [this] (const juce::FileChooser& chooser)
+    {
+        const auto file = chooser.getResult();
+
+        if (! file.existsAsFile())
+            return;
+
+        if (engine.loadTake (file))
+        {
+            bpmSlider.setValue (engine.bpm.load(), juce::dontSendNotification);
+            appendLog ("Take loaded: " + file.getFileName() + " (" + juce::String (engine.getTakeEventCount())
+                       + " events, " + formatTime (engine.getTakeLengthSeconds()) + ")");
+        }
+        else
+        {
+            appendLog ("Could not load " + file.getFileName() + ". It may be damaged or not a DrumForge take.");
+        }
+    });
+}
+
+void MainComponent::updateTakeUi()
+{
+    using State = df::DrumEngine::TakeState;
+    const auto state = engine.getTakeState();
+
+    recordButton.setToggleState (state == State::Recording, juce::dontSendNotification);
+    playButton.setToggleState (state == State::Playing, juce::dontSendNotification);
+
+    if (takeBusy)
+    {
+        if (state != State::Idle)
+        {
+            takeSawActive = true;
+        }
+        else if (takeSawActive)
+        {
+            finishTake();
+        }
+        else if (++takeWaitTicks > 120)       // about 2 seconds and the audio thread never started it
+        {
+            takeBusy = false;
+            engine.stopWavCapture();
+            appendLog ("The take did not start. Check that an audio device is running (Audio / MIDI settings).");
+        }
+    }
+
+    if (wavStopTicks > 0 && --wavStopTicks == 0)
+    {
+        engine.stopWavCapture();
+        appendLog ("WAV saved: " + pendingWavFile.getFullPathName());
+    }
+
+    juce::String text;
+
+    if (state == State::Recording)
+        text = "Recording " + formatTime (engine.getTakeSeconds()) + "  (" + juce::String (engine.getTakeEventCount()) + " events)";
+    else if (state == State::Playing)
+        text = "Playing " + formatTime (engine.getTakeSeconds()) + " of " + formatTime (engine.getTakeLengthSeconds());
+    else if (engine.getTakeEventCount() > 0)
+        text = "Take ready: " + juce::String (engine.getTakeEventCount()) + " events, " + formatTime (engine.getTakeLengthSeconds())
+               + ". Press Play to replay it on the current kit.";
+    else
+        text = "No take yet. Press Record, play your kit, then press Stop. Takes are saved in the takes folder.";
+
+    if (engine.isWavCapturing())
+        text += "   (saving WAV)";
+
+    if (text != lastTakeText)
+    {
+        lastTakeText = text;
+        takeLabel.setText (text, juce::dontSendNotification);
+    }
 }
 
 //==============================================================================
@@ -527,6 +806,9 @@ std::unique_ptr<juce::XmlElement> MainComponent::loadSettings()
     engine.reverbReturn.store ((float) root->getDoubleAttribute ("reverbReturn", 0.5));
     engine.hatCc.store (root->getIntAttribute ("hatCc", 4));
     engine.hatInvert.store (root->getBoolAttribute ("hatInvert", false));
+    engine.bpm.store ((float) juce::jlimit (40.0, 240.0, root->getDoubleAttribute ("bpm", 100.0)));
+    engine.metronomeOn.store (root->getBoolAttribute ("click", false));
+    wavButton.setToggleState (root->getBoolAttribute ("saveWav", false), juce::dontSendNotification);
 
     const auto savedKit = root->getStringAttribute ("kit");
 
@@ -591,6 +873,9 @@ void MainComponent::saveSettings()
     root.setAttribute ("reverbReturn", (double) engine.reverbReturn.load());
     root.setAttribute ("hatCc", engine.hatCc.load());
     root.setAttribute ("hatInvert", engine.hatInvert.load() ? 1 : 0);
+    root.setAttribute ("bpm", (double) engine.bpm.load());
+    root.setAttribute ("click", engine.metronomeOn.load() ? 1 : 0);
+    root.setAttribute ("saveWav", wavButton.getToggleState() ? 1 : 0);
 
     for (int pad = 0; pad < df::NumPads; ++pad)
     {
