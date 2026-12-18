@@ -11,7 +11,7 @@
 namespace df
 {
 //==============================================================================
-// Pads. Phase 1 has one sound slot per pad. The hi-hat pedal and choke come in phase 2.
+// Pads. New pads are added at the end so saved settings keep working.
 enum PadId
 {
     Kick = 0,
@@ -20,9 +20,12 @@ enum PadId
     Tom1,
     Tom2,
     Tom3,
-    HiHat,
+    HiHat,          // closed hi-hat
     Crash,
     Ride,
+    HiHatOpen,      // open hi-hat
+    HiHatPedal,     // foot "chick" when the pedal is pressed
+    RideBell,
     NumPads
 };
 
@@ -45,6 +48,9 @@ inline const PadInfo& padInfo (int pad)
         { "hihat", "Hi-hat", 42 },
         { "crash", "Crash",  49 },
         { "ride",  "Ride",   51 },
+        { "hihatopen",  "Hat open",  46 },
+        { "hihatpedal", "Hat pedal", 44 },
+        { "ridebell",   "Ride bell", 53 },
     };
     return infos[juce::jlimit (0, (int) NumPads - 1, pad)];
 }
