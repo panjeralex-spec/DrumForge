@@ -39,7 +39,7 @@ class DrumEngine : public juce::AudioSource,
 {
 public:
     DrumEngine();
-    ~DrumEngine() override = default;
+    ~DrumEngine() override;
 
     //==========================================================================
     // AudioSource (audio thread)
@@ -83,6 +83,33 @@ public:
     void clearChokeRules();
     bool getChokeRule (int pad, int& type, int& data1) const;   // type is the MIDI status nibble, 0 = none
     void setChokeRule (int pad, int type, int data1);
+
+    //==========================================================================
+    // Record and replay. A take stores hits, hi-hat pedal moves and chokes with exact timing.
+    // Commands are queued from the UI and applied by the audio thread at the next block.
+    enum class TakeState { Idle = 0, Recording, Playing };
+
+    void requestRecord()  { takeCommand.store (1); }
+    void requestPlay()    { takeCommand.store (2); }
+    void requestStop()    { takeCommand.store (3); }
+
+    TakeState getTakeState() const   { return (TakeState) takeState.load(); }
+    double getTakeSeconds() const;          // position while recording or playing
+    double getTakeLengthSeconds() const;    // length of the stored take
+    int getTakeEventCount() const            { return takeCount.load(); }
+
+    // These only work while idle (they return false otherwise)
+    bool saveTake (const juce::File& file) const;
+    bool loadTake (const juce::File& file);
+
+    // Metronome click, heard in the headphones but not written to the WAV file
+    std::atomic<bool> metronomeOn { false };
+    std::atomic<float> bpm { 100.0f };
+
+    // Writes the engine output to a 24-bit WAV file until stopped
+    bool startWavCapture (const juce::File& file);
+    void stopWavCapture();
+    bool isWavCapturing() const              { return wavActive.load(); }
 
     //==========================================================================
     // Settings shared with the audio thread
@@ -153,6 +180,58 @@ private:
     std::atomic<int> learnChokePad { -1 };
     std::atomic<bool> closeOpenHat { false };               // pedal was pushed down, silence the open hat
     std::atomic<float> prevClosedness { 1.0f };
+    std::atomic<int> hatValueLive { -1 };                   // real pedal position, kept even while a take replays
+
+    //==========================================================================
+    // take recording and replay
+    struct TakeEvent
+    {
+        juce::uint32 time = 0;      // samples since the take started, at the rate it was recorded
+        juce::uint8 kind = 0;       // TakeHit, TakePedal or TakeChoke
+        juce::uint8 a = 0;          // hit: pad, pedal: value, choke: pad
+        juce::uint8 b = 0;          // hit: velocity
+        juce::uint8 spare = 0;
+    };
+
+    enum TakeKind : juce::uint8 { TakeHit = 1, TakePedal = 2, TakeChoke = 3 };
+
+    static constexpr int maxTakeEvents = 100000;
+    static constexpr double takeTailSeconds = 3.0;    // replay keeps running this long after the last moment
+
+    void applyTakeCommand();
+    void recordEvent (int kind, int a, int b);
+    void playTakeEvents();
+    void advanceTake (int numSamples);
+    void endTake();
+    void addMetronome (float* left, float* right, int numSamples);
+    void applyPedalValue (int value);
+
+    std::vector<TakeEvent> take;                       // sized once, so the audio thread never allocates
+    std::atomic<int> takeCount { 0 };
+    std::atomic<int> takeRate { 44100 };
+    std::atomic<juce::int64> takeLength { 0 };         // samples at takeRate
+    std::atomic<int> takeState { 0 };                  // written by the audio thread only
+    std::atomic<int> takeCommand { 0 };                // 0 none, 1 record, 2 play, 3 stop
+    std::atomic<juce::int64> takePosShared { 0 };
+
+    juce::int64 takePos = 0;                           // audio thread
+    int playIndex = 0;
+    double replayRatio = 1.0;
+    int lastRecordedHat = -2;
+
+    // metronome (audio thread)
+    double metroCountdown = 0.0;
+    int metroBeat = 0;
+    int clickRemaining = 0;
+    int clickTotal = 1;
+    double clickPhase = 0.0;
+    double clickFreq = 1000.0;
+
+    // WAV capture
+    juce::TimeSliceThread writerThread { "DrumForge WAV writer" };
+    juce::SpinLock writerLock;
+    std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter> threadedWriter;   // under writerLock
+    std::atomic<bool> wavActive { false };
 
     SpscQueue<MidiEvt, 256> midiQueue;     // MIDI thread -> audio thread
     SpscQueue<MidiEvt, 64> uiQueue;        // UI thread -> audio thread (d1 = pad, d2 = velocity)
@@ -169,5 +248,8 @@ private:
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (DrumEngine)
 };
+
+// Folder where takes and WAV files are saved
+juce::File getTakesFolder();
 
 } // namespace df
